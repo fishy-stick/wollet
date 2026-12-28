@@ -105,11 +105,102 @@ public sealed class PresentationStateTests
     }
 
     [TestMethod]
+    [DataRow(1, 0, 1, true)]
+    [DataRow(12, 0, 1, true)]
+    [DataRow(0, 0, 1, false)]
+    [DataRow(2, 0, 0, false)]
+    [DataRow(2, 0, -1, false)]
+    [DataRow(2, 4, 1, false)]
+    [DataRow(2, 1, 1, false)]
+    public void OnlyActiveUnlockedInteractiveSessionsCanAct(int id, int state, int flags, bool allowed)
+    {
+        var info = new DesktopSession.Info { Level = 1, SessionId = (uint)id, State = state, Flags = flags };
+        Assert.AreEqual(allowed, info.Allows((uint)id));
+        Assert.IsFalse(info.Allows((uint)id + 1));
+        info.Level = 2;
+        Assert.IsFalse(info.Allows((uint)id));
+    }
+
+    [TestMethod]
+    public async Task IdleFailuresBackOffSilentlyAndSessionSwitchRetriesImmediately()
+    {
+        var clock = new ManualClock();
+        var calls = 0;
+        using var controller = new DesktopPlanController((_, _) =>
+        {
+            if (++calls <= 4) throw new IOException("offline");
+            return Task.FromResult(new DesktopPlanResponse(Plan(remaining: 3500)));
+        }, clock);
+        controller.ConnectionWarningChanged += _ => Assert.Fail("Idle desktop must stay silent");
+        await controller.PollAsync();
+        foreach (var delay in new[] { 500, 1000, 2000 })
+        {
+            var before = calls;
+            clock.Advance(delay - 1);
+            await controller.PollAsync();
+            Assert.AreEqual(before, calls);
+            clock.Advance(1);
+            await controller.PollAsync();
+            Assert.AreEqual(before + 1, calls);
+        }
+        controller.ResetSession();
+        await controller.PollAsync();
+        Assert.AreEqual(3500d, controller.State.RemainingMilliseconds);
+    }
+
+    [TestMethod]
+    [DataRow("snapshot")]
+    [DataRow("cancel")]
+    [DataRow("execute")]
+    public async Task SessionDenialClearsPlanAndReconnectionUsesServiceTime(string action)
+    {
+        var calls = 0;
+        using var controller = new DesktopPlanController((request, _) =>
+        {
+            ++calls;
+            if (calls == 2) Assert.AreEqual(action, request.Action);
+            return Task.FromResult(calls == 2 ? new DesktopPlanResponse(null, false, DesktopPlanWire.SessionNotAllowed)
+                : new DesktopPlanResponse(Plan(remaining: calls == 1 ? 9000 : 3000)));
+        }, new ManualClock());
+        controller.ConnectionWarningChanged += _ => Assert.Fail("Session denial must stay silent");
+        await controller.PollAsync();
+        if (action == "snapshot") await controller.PollAsync();
+        else await controller.RequestActionAsync(action);
+        Assert.IsFalse(controller.State.IsVisible);
+        Assert.IsFalse(controller.State.CanAct);
+        Assert.IsNull(controller.State.Error);
+        await controller.PollAsync();
+        Assert.AreEqual(2, calls);
+        controller.ResetSession();
+        await controller.PollAsync();
+        Assert.AreEqual(3000d, controller.State.RemainingMilliseconds);
+    }
+
+    [TestMethod]
+    public async Task SessionChangeDropsLateSnapshotAndQueuedAction()
+    {
+        var blocked = new TaskCompletionSource<DesktopPlanResponse>();
+        var calls = 0;
+        using var controller = new DesktopPlanController((_, _) => ++calls == 1
+            ? Task.FromResult(new DesktopPlanResponse(Plan())) : blocked.Task);
+        await controller.PollAsync();
+        var poll = controller.PollAsync();
+        var action = controller.RequestActionAsync("execute");
+        controller.ResetSession();
+        blocked.SetResult(new(Plan()));
+        await Task.WhenAll(poll, action);
+        Assert.AreEqual(2, calls);
+        Assert.IsFalse(controller.State.IsVisible);
+    }
+
+    [TestMethod]
     public async Task ConnectionWarningsAreDebouncedAndClearedOnRecovery()
     {
-        var fail = true;
+        var fail = false;
         using var controller = new DesktopPlanController((_, _) => fail
-            ? throw new IOException("unavailable") : Task.FromResult(new DesktopPlanResponse(null)));
+            ? throw new IOException("unavailable") : Task.FromResult(new DesktopPlanResponse(Plan())));
+        await controller.PollAsync();
+        fail = true;
         var warnings = new List<string?>();
         controller.ConnectionWarningChanged += warnings.Add;
         await controller.PollAsync(); await controller.PollAsync();

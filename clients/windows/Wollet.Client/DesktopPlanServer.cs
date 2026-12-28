@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
@@ -26,14 +25,12 @@ internal sealed class DesktopPlanServer(ShutdownPlanEngine engine, ConnectionCom
             PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance, 4096, 4096, acl);
         await RunConnectionsAsync(pipe, async requestToken =>
         {
-            if (!GetNamedPipeClientProcessId(pipe.SafePipeHandle, out var pid)) return;
-            using var process = Process.GetProcessById(checked((int)pid));
-            if (process.SessionId != WTSGetActiveConsoleSessionId()) return;
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(requestToken);
             deadline.CancelAfter(TimeSpan.FromSeconds(2));
             var request = await DesktopPlanWire.ReadAsync<DesktopPlanRequest>(pipe, deadline.Token);
             DesktopPlanResponse response;
-            if (request.Action == "snapshot") response = new(await engine.SnapshotAsync(deadline.Token));
+            if (!AllowsSession(pipe)) response = new(null, false, DesktopPlanWire.SessionNotAllowed);
+            else if (request.Action == "snapshot") response = new(await engine.SnapshotAsync(deadline.Token));
             else if (request.Action == "compatibility") response = new(null, Compatibility: compatibility.Snapshot);
             else if (request.Action is "cancel" or "execute")
             {
@@ -77,8 +74,18 @@ internal sealed class DesktopPlanServer(ShutdownPlanEngine engine, ConnectionCom
             }
         }
     }
+
+    internal static bool AllowsSession(NamedPipeServerStream pipe)
+    {
+        if (!GetNamedPipeClientSessionId(pipe.SafePipeHandle, out var id)) return false;
+        // LocalService may lack cross-user query rights. Scope impersonation to
+        // querying the pipe peer's own session, never to a shutdown operation.
+        var allowed = false;
+        try { pipe.RunAsClient(() => allowed = DesktopSession.IsInteractive(id)); }
+        catch (UnauthorizedAccessException) { return false; }
+        return allowed;
+    }
+
     [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint processId);
-    [DllImport("kernel32.dll")]
-    private static extern uint WTSGetActiveConsoleSessionId();
+    private static extern bool GetNamedPipeClientSessionId(SafePipeHandle pipe, out uint id);
 }

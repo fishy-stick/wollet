@@ -8,6 +8,7 @@ public sealed record DesktopPlanRequest(string Action, string? OperationId = nul
 public sealed record DesktopPlanResponse(ShutdownPlan? Plan, bool Accepted = true, string? Error = null, CompatibilityResult? Compatibility = null);
 public static class DesktopPlanWire
 {
+    public const string SessionNotAllowed = "session_not_allowed";
     public const string PipeName = "Wollet.ShutdownPlan.v1";
     public static async Task WriteAsync<T>(Stream stream, T value, CancellationToken token)
     {

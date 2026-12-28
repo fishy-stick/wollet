@@ -9,6 +9,30 @@ namespace Wollet.Client.Windows.Tests;
 public sealed partial class WindowTests
 {
     [TestMethod]
+    public async Task PipePeerUsesTheCallingWindowsSession()
+    {
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        var id = (uint)process.SessionId;
+        var name = "Wollet.SessionTest." + Guid.NewGuid().ToString("N");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var server = new NamedPipeServerStream(name, PipeDirection.InOut, 1,
+            PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        var wait = server.WaitForConnectionAsync(timeout.Token);
+        using var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous);
+        await client.ConnectAsync(timeout.Token);
+        await wait;
+        await DesktopPlanWire.WriteAsync(client, new DesktopPlanRequest("snapshot"), timeout.Token);
+        await DesktopPlanWire.ReadAsync<DesktopPlanRequest>(server, timeout.Token);
+        var info = DesktopSession.Query(id);
+        if (id != 0)
+        {
+            Assert.AreEqual(1u, info.Level);
+            Assert.AreEqual(id, info.SessionId);
+        }
+        Assert.AreEqual(info.Allows(id), DesktopPlanServer.AllowsSession(server));
+    }
+
+    [TestMethod]
     [DataRow("cancel")]
     [DataRow("execute")]
     [DataRow("expiry")]
