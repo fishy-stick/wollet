@@ -21,8 +21,11 @@ public sealed partial class WindowTests
         using var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous);
         await client.ConnectAsync(timeout.Token);
         await wait;
-        await DesktopPlanWire.WriteAsync(client, new DesktopPlanRequest("snapshot"), timeout.Token);
-        await DesktopPlanWire.ReadAsync<DesktopPlanRequest>(server, timeout.Token);
+        // Windows can defer a pipe write until the peer consumes the bytes.
+        var read = DesktopPlanWire.ReadAsync<DesktopPlanRequest>(server, timeout.Token);
+        var request = new DesktopPlanRequest("snapshot");
+        await Task.WhenAll(read, DesktopPlanWire.WriteAsync(client, request, timeout.Token));
+        Assert.AreEqual(request, await read);
         var info = DesktopSession.Query(id);
         if (id != 0)
         {
